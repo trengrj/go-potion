@@ -32,10 +32,11 @@ type wordPieceConfig struct {
 }
 
 // wordPieceTokenizer implements the HuggingFace BERT pipeline used by every
-// POTION model except potion-multilingual-128M: BertNormalizer,
-// BertPreTokenizer, then greedy WordPiece. Words that map to the unknown
-// token are dropped, matching model2vec, which filters unknown tokens out
-// before averaging embeddings.
+// supported model except potion-multilingual-128M: added tokens are cut out
+// of the raw text, and the text between them goes through BertNormalizer,
+// BertPreTokenizer (optionally followed by FixedLength), then greedy
+// WordPiece. Words that map to the unknown token are dropped, matching
+// model2vec, which filters unknown tokens out before averaging embeddings.
 type wordPieceTokenizer struct {
 	vocab map[string]int
 	// first and cont index the vocabulary entries of up to pieceKeyBytes
@@ -55,6 +56,14 @@ type wordPieceTokenizer struct {
 	unkID                int // -1 if the vocabulary has no unknown token
 	maxInputCharsPerWord int
 	normalizer           bertNormalizer
+	// chunkLen is the length of the FixedLength pre-tokenizer, which cuts
+	// words into chunks of that many characters before WordPiece sees them
+	// (so long words are tokenized piecewise instead of becoming unknown).
+	// 0 when the pre-tokenizer is BertPreTokenizer alone.
+	chunkLen int
+	// added matches the added tokens cut out of the raw text; nil when the
+	// tokenizer has none.
+	added *addedVocab
 }
 
 // pieceKeyBytes is the longest vocabulary piece a pieceTable can index: the
@@ -246,7 +255,84 @@ func newWordPieceTokenizer(file tokenizerFile) (*wordPieceTokenizer, error) {
 		maxInputCharsPerWord = 100
 	}
 
-	return newWordPiece(cfg.Model.Vocab, unkID, maxInputCharsPerWord, *bertNormalizerFromConfig(cfg)), nil
+	chunkLen, err := fixedLengthFromPreTokenizer(file.PreTokenizer)
+	if err != nil {
+		return nil, fmt.Errorf("pre_tokenizer section: %w", err)
+	}
+
+	t := newWordPiece(cfg.Model.Vocab, unkID, maxInputCharsPerWord, *bertNormalizerFromConfig(cfg))
+	t.chunkLen = chunkLen
+	t.added = newAddedVocab(file.AddedTokens)
+	t.restrictASCII()
+	return t, nil
+}
+
+// fixedLengthFromPreTokenizer interprets the tokenizer.json pre_tokenizer
+// section of a WordPiece model. It accepts BertPreTokenizer, alone or in a
+// Sequence followed by FixedLength, and returns the FixedLength length (0
+// if there is none). An absent section means BertPreTokenizer; anything
+// else is an error so a new model config fails loudly instead of silently
+// mis-tokenizing.
+func fixedLengthFromPreTokenizer(raw json.RawMessage) (int, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return 0, nil
+	}
+	type preTokenizer struct {
+		Type   string `json:"type"`
+		Length int    `json:"length"`
+	}
+	var cfg struct {
+		preTokenizer
+		PreTokenizers []preTokenizer `json:"pretokenizers"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return 0, err
+	}
+
+	steps := []preTokenizer{cfg.preTokenizer}
+	if cfg.Type == "Sequence" {
+		steps = cfg.PreTokenizers
+	}
+	if len(steps) == 0 || steps[0].Type != "BertPreTokenizer" {
+		return 0, fmt.Errorf("unsupported pre-tokenizer for wordpiece model: %s", raw)
+	}
+	switch {
+	case len(steps) == 1:
+		return 0, nil
+	case len(steps) == 2 && steps[1].Type == "FixedLength" && steps[1].Length > 0:
+		return steps[1].Length, nil
+	default:
+		return 0, fmt.Errorf("unsupported pre-tokenizer for wordpiece model: %s", raw)
+	}
+}
+
+// restrictASCII adjusts the byte classes tokenizeASCII runs on for added
+// tokens and FixedLength. Punctuation bytes an added token starts with
+// (the "[" of the special tokens) become asciiPunctAdded, so the fast path
+// checks for a token there and nowhere else. Configurations it can't handle
+// take it out of play altogether, by classing every byte as classGeneral:
+// it inlines the WordPiece lookup of words of up to pieceKeyBytes bytes,
+// which a shorter FixedLength chunk would have to split, and an added token
+// starting with a letter, digit or space could begin anywhere in a word. No
+// supported model has either.
+func (t *wordPieceTokenizer) restrictASCII() {
+	restrict := t.chunkLen > 0 && t.chunkLen < pieceKeyBytes
+	if t.added != nil {
+		for b, class := range asciiClass {
+			switch {
+			case !t.added.start[b]:
+			case class != asciiPunct:
+				restrict = true
+			case t.class[b] == asciiPunct:
+				t.class[b] = asciiPunctAdded
+			}
+		}
+	}
+	if restrict {
+		for b := range t.class {
+			t.class[b] = classGeneral
+		}
+	}
 }
 
 // newWordPiece assembles a wordPieceTokenizer and its lookup tables from a
@@ -321,6 +407,9 @@ const (
 	asciiWord byte = iota
 	asciiSpace
 	asciiPunct
+	// asciiPunctAdded marks, in wordPieceTokenizer.class only, punctuation
+	// bytes that an added token starts with
+	asciiPunctAdded
 	// classGeneral marks, in wordPieceTokenizer.class only, the bytes that
 	// send tokenizeASCII back to the general pipeline
 	classGeneral
@@ -403,7 +492,10 @@ func (t *wordPieceTokenizer) word2tok(dst []int, word string) ([]int, error) {
 	mark := len(dst)
 
 	// Rune count never exceeds byte length, so words short enough in bytes
-	// skip the counting scan entirely
+	// skip the counting scans entirely
+	if t.chunkLen > 0 && len(word) > t.chunkLen && utf8.RuneCountInString(word) > t.chunkLen {
+		return t.chunks2tok(dst, word)
+	}
 	if len(word) > t.maxInputCharsPerWord && utf8.RuneCountInString(word) > t.maxInputCharsPerWord {
 		return t.dropUnknown(dst, mark, word)
 	}
@@ -454,6 +546,24 @@ func (t *wordPieceTokenizer) word2tok(dst []int, word string) ([]int, error) {
 	return dst, nil
 }
 
+// chunks2tok applies the FixedLength pre-tokenizer to a word longer than
+// chunkLen characters: it is cut into chunks of chunkLen characters (the
+// last one shorter), each tokenized as a word of its own.
+func (t *wordPieceTokenizer) chunks2tok(dst []int, word string) ([]int, error) {
+	var err error
+	start, count := 0, 0
+	for i := range word {
+		if count == t.chunkLen {
+			if dst, err = t.word2tok(dst, word[start:i]); err != nil {
+				return nil, err
+			}
+			start, count = i, 0
+		}
+		count++
+	}
+	return t.word2tok(dst, word[start:])
+}
+
 // dropUnknown discards any partial tokens appended for word. This matches
 // mapping the whole word to the unknown token and filtering it out.
 func (t *wordPieceTokenizer) dropUnknown(dst []int, mark int, word string) ([]int, error) {
@@ -476,9 +586,9 @@ func (t *wordPieceTokenizer) dropUnknown(dst []int, mark int, word string) ([]in
 // without ever leaving registers. Only longer words go through word2tok.
 //
 // It appends to dst and reports ok = false, with dst as it was, as soon as
-// it meets a byte it can't handle (non-ASCII, or a control
-// character the normalizer deletes); the caller then runs the general
-// pipeline on the whole sentence.
+// it meets something it can't handle (a non-ASCII byte, a control character
+// the normalizer deletes, or an added token); the caller then runs the
+// general pipeline on the whole sentence.
 func (t *wordPieceTokenizer) tokenizeASCII(dst []int, s string) (tokens []int, ok bool, err error) {
 	mark := len(dst)
 	lowercase := t.normalizer.Lowercase
@@ -501,7 +611,17 @@ func (t *wordPieceTokenizer) tokenizeASCII(dst []int, s string) (tokens []int, o
 			continue
 		case asciiWord:
 		default:
-			return dst[:mark], false, nil
+			// Kept out of the cases above: a further case there slows
+			// the whole loop down by a percent or two
+			var handled bool
+			if dst, handled, err = t.addedPunct2tok(dst, s, i); err != nil {
+				return nil, false, err
+			}
+			if !handled {
+				return dst[:mark], false, nil
+			}
+			i++
+			continue
 		}
 
 		// Measure the run of letters and digits at i, up to sixteen of
@@ -529,7 +649,7 @@ func (t *wordPieceTokenizer) tokenizeASCII(dst []int, s string) (tokens []int, o
 		// punctuation character ends it. Anything else continues the
 		// word or falls back, which the byte loop below sorts out.
 		end := i + n
-		if end == len(s) || t.class[s[end]]-asciiSpace <= asciiPunct-asciiSpace {
+		if end == len(s) || t.class[s[end]]-asciiSpace <= asciiPunctAdded-asciiSpace {
 			if id := t.first.lookup(lo, hi, n); id >= 0 {
 				dst = append(dst, id)
 				i = end
@@ -556,6 +676,26 @@ func (t *wordPieceTokenizer) tokenizeASCII(dst []int, s string) (tokens []int, o
 		i = end
 	}
 	return dst, true, nil
+}
+
+// addedPunct2tok handles the bytes tokenizeASCII has no fast case for. A
+// punctuation byte that an added token starts with (asciiPunctAdded) is
+// tokenized as the punctuation it is, unless a token does start there; that
+// and every other byte (classGeneral) is left to the general pipeline,
+// reported as handled = false.
+func (t *wordPieceTokenizer) addedPunct2tok(dst []int, s string, i int) (tokens []int, handled bool, err error) {
+	b := s[i]
+	if t.class[b] != asciiPunctAdded {
+		return dst, false, nil
+	}
+	if _, n := t.added.match(s, i); n > 0 {
+		return dst, false, nil
+	}
+	if id := t.singleByte[b]; id >= 0 {
+		return append(dst, int(id)), true, nil
+	}
+	dst, err = t.dropUnknown(dst, len(dst), s[i:i+1])
+	return dst, err == nil, err
 }
 
 // pieces2tok is word2tok for a normalized all-ASCII word of n <=
@@ -621,7 +761,46 @@ func (t *wordPieceTokenizer) tokenize(sentence string) ([]int, error) {
 	if ok || err != nil {
 		return allTokens, err
 	}
+	if t.added != nil {
+		return t.tokenizeAdded(allTokens, sentence)
+	}
 	return t.tokenizeGeneral(allTokens, sentence)
+}
+
+// tokenizeAdded cuts the added tokens out of the raw sentence, leftmost
+// longest match first, and runs the general pipeline on each stretch of
+// text between them, appending to dst. As in the reference implementation
+// the stretches are normalized and pre-tokenized independently, so an added
+// token always ends the word before it. A literal unknown token in the text
+// is dropped like any other unknown.
+func (t *wordPieceTokenizer) tokenizeAdded(dst []int, sentence string) ([]int, error) {
+	var err error
+	start := 0
+	for i := 0; i < len(sentence); {
+		if !t.added.start[sentence[i]] {
+			i++
+			continue
+		}
+		id, n := t.added.match(sentence, i)
+		if n == 0 {
+			i++
+			continue
+		}
+		if start < i {
+			if dst, err = t.tokenizeGeneral(dst, sentence[start:i]); err != nil {
+				return nil, err
+			}
+		}
+		if id != t.unkID {
+			dst = append(dst, id)
+		}
+		i += n
+		start = i
+	}
+	if start < len(sentence) {
+		return t.tokenizeGeneral(dst, sentence[start:])
+	}
+	return dst, nil
 }
 
 // tokenizeGeneral runs the full pipeline — normalizer, pre-tokenizer, then

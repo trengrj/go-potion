@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -198,6 +199,169 @@ func TestNewWordPieceTokenizer(t *testing.T) {
 	}
 	if tok.maxInputCharsPerWord != 100 {
 		t.Errorf("maxInputCharsPerWord = %d, want default 100", tok.maxInputCharsPerWord)
+	}
+}
+
+// addedTokensFile is a tokenizer.json with added tokens and a FixedLength
+// pre-tokenizer, the two features blink-multilingual-64M adds to the BERT
+// pipeline.
+func addedTokensFile(preTokenizer string) tokenizerFile {
+	return tokenizerFile{
+		AddedTokens: []addedToken{
+			{ID: 0, Content: "[PAD]"},
+			{ID: 1, Content: "[UNK]"},
+			{ID: 20, Content: "一个"},
+			{ID: 21, Content: "一个人"},
+			{ID: 22, Content: "タワー"},
+			// Longer than a pieceTable key
+			{ID: 23, Content: "インターナショナル"},
+			// Options with other matching rules are not matched verbatim
+			{ID: 24, Content: "[MASK]", SingleWord: true},
+			{ID: 25, Content: "[CLS]", Normalized: true},
+		},
+		Normalizer: json.RawMessage(`{
+			"type": "BertNormalizer",
+			"clean_text": true,
+			"handle_chinese_chars": true,
+			"strip_accents": false,
+			"lowercase": true
+		}`),
+		PreTokenizer: json.RawMessage(preTokenizer),
+		Model: json.RawMessage(`{
+			"type": "WordPiece",
+			"unk_token": "[UNK]",
+			"vocab": {
+				"[PAD]": 0, "[UNK]": 1, "[": 2, "]": 3, "mask": 4, "cls": 5,
+				"a": 6, "##a": 7, "aa": 8, "##aa": 9, "abc": 10, "def": 11,
+				"一": 12, "个": 13, "人": 14, "タ": 15, "##ワ": 16, "é": 17, "##é": 18
+			}
+		}`),
+	}
+}
+
+func TestWordPieceAddedTokens(t *testing.T) {
+	tok, err := newWordPieceTokenizer(addedTokensFile(`{"type": "BertPreTokenizer"}`))
+	if err != nil {
+		t.Fatalf("newWordPieceTokenizer: %v", err)
+	}
+
+	testCases := []struct {
+		input    string
+		expected []int
+	}{
+		// The longest token starting at the leftmost match wins
+		{"一个", []int{20}},
+		{"一个人", []int{21}},
+		{"一个个", []int{20, 13}},
+		// Characters outside an added token go through the normal pipeline
+		{"个一人", []int{13, 12, 14}},
+		// A space keeps a token from matching
+		{"一 个", []int{12, 13}},
+		// Matches split the words around them
+		{"abc一个def", []int{10, 20, 11}},
+		{"タワー", []int{22}},
+		{"タワ", []int{15, 16}},
+		{"インターナショナル", []int{23}},
+		{"abcインターナショナル一个", []int{10, 23, 20}},
+		// Special tokens are matched in pure ASCII text too; the unknown
+		// token is dropped, the others are kept
+		{"abc [PAD] def", []int{10, 0, 11}},
+		{"abc[PAD]def", []int{10, 0, 11}},
+		{"abc [UNK] def", []int{10, 11}},
+		{"[PAD]", []int{0}},
+		{"[UNK]", []int{}},
+		// Matching is on the raw text, so case matters
+		{"[pad]", []int{2, 3}},
+		// A partial token is ordinary text
+		{"[PAD", []int{2}},
+		// Tokens with unsupported options tokenize as ordinary text
+		{"[MASK] [CLS]", []int{2, 4, 3, 2, 5, 3}},
+	}
+
+	for _, tc := range testCases {
+		got, err := tok.tokenize(tc.input)
+		if err != nil {
+			t.Errorf("tokenize(%q) returned error: %v", tc.input, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, tc.expected) {
+			t.Errorf("tokenize(%q) = %v, want %v", tc.input, got, tc.expected)
+		}
+	}
+
+	// An added token starting with a letter can begin mid-word, where the
+	// ASCII fast path doesn't look, so the fast path is disabled
+	file := addedTokensFile(`{"type": "BertPreTokenizer"}`)
+	file.AddedTokens = append(file.AddedTokens, addedToken{ID: 30, Content: "bc"})
+	tok, err = newWordPieceTokenizer(file)
+	if err != nil {
+		t.Fatalf("newWordPieceTokenizer: %v", err)
+	}
+	got, err := tok.tokenize("abc def")
+	if err != nil {
+		t.Fatalf("tokenize: %v", err)
+	}
+	if want := []int{6, 30, 11}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tokenize(%q) = %v, want %v", "abc def", got, want)
+	}
+}
+
+func TestWordPieceFixedLength(t *testing.T) {
+	const sequence = `{"type": "Sequence", "pretokenizers": [{"type": "BertPreTokenizer"}, {"type": "FixedLength", "length": %d}]}`
+
+	testCases := []struct {
+		length   int
+		input    string
+		expected []int
+	}{
+		// Chunks of three: "aaa" "aaa" "a", each tokenized as its own word
+		{3, "aaaaaaa", []int{8, 7, 8, 7, 6}},
+		// A word of exactly the chunk length is left whole
+		{3, "aaa", []int{8, 7}},
+		// The length counts characters, not bytes
+		{3, "éééé", []int{17, 18, 18, 17}},
+		// An unknown chunk is dropped without taking its neighbours along
+		{3, "aaaxxxaa", []int{8, 7, 8}},
+		{100, strings.Repeat("a", 101), append([]int{8}, append(slices.Repeat([]int{9}, 49), 6)...)},
+	}
+
+	for _, tc := range testCases {
+		tok, err := newWordPieceTokenizer(addedTokensFile(fmt.Sprintf(sequence, tc.length)))
+		if err != nil {
+			t.Fatalf("newWordPieceTokenizer: %v", err)
+		}
+		if tok.chunkLen != tc.length {
+			t.Errorf("chunkLen = %d, want %d", tok.chunkLen, tc.length)
+		}
+		got, err := tok.tokenize(tc.input)
+		if err != nil {
+			t.Errorf("tokenize(%q) returned error: %v", tc.input, err)
+			continue
+		}
+		if !reflect.DeepEqual(got, tc.expected) {
+			t.Errorf("length %d: tokenize(%q) = %v, want %v", tc.length, tc.input, got, tc.expected)
+		}
+	}
+
+	// Without FixedLength, a word over max_input_chars_per_word is unknown
+	tok, err := newWordPieceTokenizer(addedTokensFile(`{"type": "BertPreTokenizer"}`))
+	if err != nil {
+		t.Fatalf("newWordPieceTokenizer: %v", err)
+	}
+	if got, _ := tok.tokenize(strings.Repeat("a", 101)); len(got) != 0 {
+		t.Errorf("expected an over-long word to be dropped, got %v", got)
+	}
+
+	for _, pre := range []string{
+		`{"type": "Whitespace"}`,
+		`{"type": "Sequence", "pretokenizers": []}`,
+		`{"type": "Sequence", "pretokenizers": [{"type": "FixedLength", "length": 5}]}`,
+		`{"type": "Sequence", "pretokenizers": [{"type": "BertPreTokenizer"}, {"type": "FixedLength", "length": 0}]}`,
+		`{"type": "Sequence", "pretokenizers": [{"type": "BertPreTokenizer"}, {"type": "Punctuation"}]}`,
+	} {
+		if _, err := newWordPieceTokenizer(addedTokensFile(pre)); err == nil {
+			t.Errorf("expected an error for pre-tokenizer %s", pre)
+		}
 	}
 }
 

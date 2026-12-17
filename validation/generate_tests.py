@@ -19,7 +19,7 @@ from pathlib import Path
 from model2vec import StaticModel
 
 # Every model in the POTION collection
-# (https://huggingface.co/collections/minishlab/potion), plus blink-8M
+# (https://huggingface.co/collections/minishlab/potion), plus the blink models
 MODELS = {
     "BASE2M": "minishlab/potion-base-2M",
     "BASE4M": "minishlab/potion-base-4M",
@@ -31,6 +31,7 @@ MODELS = {
     "CODE16MV2": "minishlab/potion-code-16M-v2",
     "MULTILINGUAL128M": "minishlab/potion-multilingual-128M",
     "BLINK8M": "minishlab/blink-8M",
+    "BLINKMULTILINGUAL64M": "minishlab/blink-multilingual-64M",
 }
 
 # potion-code-16M-v2 ships float16 embeddings; numpy would then average in
@@ -90,6 +91,26 @@ EXAMPLES = [
     "Mixed languages: hello, 世界, мир, and عالم together",
 ]
 
+# Extra examples for individual models, exercising tokenizer features the
+# shared examples don't reach. Kept per model so adding one doesn't require
+# regenerating every other model's samples.
+EXTRA_EXAMPLES = {
+    "BLINKMULTILINGUAL64M": [
+        # Chinese and Japanese words stored as added tokens, next to
+        # characters that are not
+        "一个人可以使用什么",
+        "年会費ティアードの販促",
+        # Added tokens are matched in the raw text: mid-word, before
+        # full-width forms are lowercased, and not across a space
+        "abc一个def ＡＢＣ可以 一 个",
+        # Literal special tokens: [UNK] is dropped, [PAD] is kept
+        "hello [UNK] world [PAD] x",
+        # FixedLength pre-tokenizer: words are cut into 100-character chunks
+        "a" * 250,
+        "ท" * 130 + " " + "é" * 101,
+    ],
+}
+
 
 def main() -> None:
     out_dir = Path(__file__).parent / "samples"
@@ -102,7 +123,7 @@ def main() -> None:
         model = StaticModel.from_pretrained(repo, quantize_to=QUANTIZE_TO.get(name))
 
         output = []
-        for example in EXAMPLES:
+        for example in EXAMPLES + EXTRA_EXAMPLES.get(name, []):
             output.append(
                 {
                     "text": example,

@@ -22,22 +22,24 @@ import (
 type Model string
 
 const (
-	BASE2M           Model = "BASE2M"
-	BASE4M           Model = "BASE4M"
-	BASE8M           Model = "BASE8M"
-	BASE32M          Model = "BASE32M"
-	RETRIEVAL32M     Model = "RETRIEVAL32M"
-	SCIENCE32M       Model = "SCIENCE32M"
-	CODE16M          Model = "CODE16M"
-	CODE16MV2        Model = "CODE16MV2"
-	MULTILINGUAL128M Model = "MULTILINGUAL128M"
-	BLINK8M          Model = "BLINK8M"
+	BASE2M               Model = "BASE2M"
+	BASE4M               Model = "BASE4M"
+	BASE8M               Model = "BASE8M"
+	BASE32M              Model = "BASE32M"
+	RETRIEVAL32M         Model = "RETRIEVAL32M"
+	SCIENCE32M           Model = "SCIENCE32M"
+	CODE16M              Model = "CODE16M"
+	CODE16MV2            Model = "CODE16MV2"
+	MULTILINGUAL128M     Model = "MULTILINGUAL128M"
+	BLINK8M              Model = "BLINK8M"
+	BLINKMULTILINGUAL64M Model = "BLINKMULTILINGUAL64M"
 )
 
 // modelRepos maps each supported model to its HuggingFace repository. This
 // covers every model in the POTION collection
-// (https://huggingface.co/collections/minishlab/potion), plus blink-8M, the
-// contrastively trained successor to potion-base-8M.
+// (https://huggingface.co/collections/minishlab/potion), plus the blink
+// models: blink-8M, the contrastively trained successor to potion-base-8M,
+// and blink-multilingual-64M, its multilingual counterpart.
 var modelRepos = map[Model]string{
 	BASE2M:           "minishlab/potion-base-2M",
 	BASE4M:           "minishlab/potion-base-4M",
@@ -49,6 +51,8 @@ var modelRepos = map[Model]string{
 	CODE16MV2:        "minishlab/potion-code-16M-v2",
 	MULTILINGUAL128M: "minishlab/potion-multilingual-128M",
 	BLINK8M:          "minishlab/blink-8M",
+
+	BLINKMULTILINGUAL64M: "minishlab/blink-multilingual-64M",
 }
 
 // Models returns all supported models in a stable order.
@@ -58,22 +62,23 @@ func Models() []Model {
 		RETRIEVAL32M, SCIENCE32M,
 		CODE16M, CODE16MV2,
 		MULTILINGUAL128M,
-		BLINK8M,
+		BLINK8M, BLINKMULTILINGUAL64M,
 	}
 }
 
 // tokenizer converts raw text into the token IDs model2vec would produce for
 // the same model. The two implementations mirror the two tokenizer families
-// used by POTION models: WordPiece (all base/retrieval/science/code models)
-// and SentencePiece Unigram (potion-multilingual-128M).
+// used by the supported models: WordPiece (the base/retrieval/science/code
+// and blink models) and SentencePiece Unigram (potion-multilingual-128M).
 type tokenizer interface {
 	tokenize(sentence string) ([]int, error)
 }
 
-// tokenizerFile is the top-level structure of tokenizer.json. The normalizer
-// and model sections differ per tokenizer family, so they are kept raw and
-// interpreted by the family-specific constructors.
+// tokenizerFile is the top-level structure of tokenizer.json. The
+// normalizer, pre-tokenizer and model sections differ per tokenizer family,
+// so they are kept raw and interpreted by the family-specific constructors.
 type tokenizerFile struct {
+	AddedTokens  []addedToken    `json:"added_tokens"`
 	Normalizer   json.RawMessage `json:"normalizer"`
 	PreTokenizer json.RawMessage `json:"pre_tokenizer"`
 	Model        json.RawMessage `json:"model"`

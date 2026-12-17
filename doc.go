@@ -3,9 +3,9 @@
 // the same vectors as the Python model2vec library.
 //
 // A static embedding is the L2-normalized mean of per-token vectors: text
-// is tokenized (WordPiece for most models, SentencePiece Unigram for the
-// multilingual one), each token ID looked up in a pre-computed embedding
-// matrix, and the rows averaged. No neural network runs at inference time,
+// is tokenized (WordPiece for most models, SentencePiece Unigram for
+// potion-multilingual-128M), each token ID looked up in a pre-computed
+// embedding matrix, and the rows averaged. No neural network runs at inference time,
 // which makes encoding orders of magnitude faster than a transformer at
 // the cost of context-insensitive embeddings.
 //

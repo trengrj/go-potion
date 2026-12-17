@@ -128,6 +128,36 @@ func (n *bertNormalizer) normalizeASCII(input string) string {
 	return string(buf[start:end])
 }
 
+// lowercaseRunes lowercases runes the way the reference implementation
+// (Rust's char::to_lowercase) does. That applies Unicode's full case
+// mappings, which differ from unicode.ToLower's one-to-one mappings for a
+// single character: İ (U+0130) lowercases to "i" plus a combining dot above
+// rather than to a bare "i". Accent-stripping normalizers never get here
+// with one, since NFD has already decomposed it.
+func lowercaseRunes(runes []rune) []rune {
+	const dottedI = 0x130
+	expand := 0
+	for i, r := range runes {
+		if r == dottedI {
+			expand++
+			continue
+		}
+		runes[i] = unicode.ToLower(r)
+	}
+	if expand == 0 {
+		return runes
+	}
+	out := make([]rune, 0, len(runes)+expand)
+	for _, r := range runes {
+		if r == dottedI {
+			out = append(out, 'i', 0x307)
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
 func (n *bertNormalizer) normalizeUnicode(input string) string {
 	// Fused clean + chinese-char pass; ranging over the string decodes
 	// runes in place without an up-front []rune conversion
@@ -168,9 +198,7 @@ func (n *bertNormalizer) normalizeUnicode(input string) string {
 		}
 		runes = out
 	} else if n.Lowercase {
-		for i, r := range runes {
-			runes[i] = unicode.ToLower(r)
-		}
+		runes = lowercaseRunes(runes)
 	}
 
 	start, end := 0, len(runes)

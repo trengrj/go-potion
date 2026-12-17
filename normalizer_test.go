@@ -64,6 +64,20 @@ func TestNormalize(t *testing.T) {
 			expected: "hello",
 			config:   defaultBertNormalizer(),
 		},
+		{
+			// Without accent stripping, İ keeps its dot as a combining
+			// mark, as in Unicode's full lowercase mapping
+			name:     "lowercase dotted capital I keeping accents",
+			input:    "İstanbul ÉTÉ",
+			expected: "i\u0307stanbul été",
+			config:   newBertNormalizer(true, true, false, true),
+		},
+		{
+			name:     "lowercase dotted capital I stripping accents",
+			input:    "İstanbul ÉTÉ",
+			expected: "istanbul ete",
+			config:   defaultBertNormalizer(),
+		},
 	}
 
 	for _, tt := range tests {
